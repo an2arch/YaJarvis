@@ -47,10 +47,20 @@ pub fn inspect(
             } else {
                 None
             };
-            let limit = limit.unwrap_or(12).clamp(1, 25) as usize;
+            let limit = limit.unwrap_or(50).clamp(1, 100) as usize;
+            let secrets = engine.store.with(diagnostics::collect_secrets);
+            let private_words = engine.store.with(diagnostics::private_words);
+            let errors = lines
+                .iter()
+                .rev()
+                .filter_map(|line| log_error(line, source, &secrets, &private_words))
+                .take(limit)
+                .collect::<Vec<_>>();
             json!({
                 "source": source,
                 "scanned_lines": lines.len(),
+                "error_count": errors.len(),
+                "errors": errors,
                 "last_youtube_alsa_error": last_youtube_alsa_error,
                 "events": lines.iter().rev().filter_map(|line| log_event(line, source)).take(limit).collect::<Vec<_>>(),
             })
@@ -118,6 +128,47 @@ fn identifier<'a>(value: &'a str, secrets: &[String]) -> Option<&'a str> {
 }
 
 // Возвращаем фиксированные коды: даже сообщение об ошибке может содержать реплику или токен.
+fn log_error(
+    line: &str,
+    source: &str,
+    secrets: &[String],
+    private_words: &[String],
+) -> Option<Value> {
+    let lower = line.to_lowercase();
+    if ![
+        "error",
+        "failed",
+        "failure",
+        "panic",
+        "exception",
+        "timeout",
+        "timed out",
+        "ошиб",
+        "не принимает",
+        "не удалось",
+        "сбой",
+        "underrun",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return None;
+    }
+    let time_local = line
+        .get(..19)
+        .and_then(|time| jiff::civil::DateTime::strptime("%Y/%m/%d %H:%M:%S", time).ok());
+    let message = if time_local.is_some() {
+        line.get(20..)?
+    } else {
+        line
+    };
+    Some(json!({
+        "source": source,
+        "time_local": time_local.map(|t| t.to_string()),
+        "message": diagnostics::scrub_personal(&diagnostics::redact_secrets(message, secrets), private_words),
+    }))
+}
+
 fn log_event(line: &str, source: &str) -> Option<Value> {
     let local_time = line
         .get(..19)
@@ -237,6 +288,18 @@ mod tests {
         let dated = log_event(&format!("2026/12/26 15:04:05 {line}"), "jarvis").unwrap();
         assert_eq!(dated["time_local"], "2026-12-26T15:04:05");
         assert!(log_event(&format!("{line}: private payload"), "jarvis").is_none());
+    }
+
+    #[test]
+    fn returns_unclassified_error_lines_with_scrubbed_text() {
+        let line = "2026/12/26 15:04:05 YouTube: неизвестный сбой, token=secret";
+        let error = log_error(line, "jarvis", &["secret".into()], &[]).unwrap();
+        assert_eq!(error["source"], "jarvis");
+        assert_eq!(error["time_local"], "2026-12-26T15:04:05");
+        let message = error["message"].as_str().unwrap();
+        assert!(!message.contains("secret"));
+        assert!(message.contains("[REDACTED]"));
+        assert!(log_error("обычная строка", "jarvis", &[], &[]).is_none());
     }
 
     #[test]
