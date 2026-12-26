@@ -1,6 +1,8 @@
 use crate::{engine::Engine, web::diagnostics};
 use serde_json::{Value, json};
 
+const YOUTUBE_ALSA_MESSAGE: &str = "YouTube: воспроизведение ALSA не принимает звук";
+
 pub fn inspect(
     engine: &Engine,
     section: &str,
@@ -32,12 +34,24 @@ pub fn inspect(
             if !matches!(source, "jarvis" | "alice" | "media") {
                 return Err("Неизвестный источник журнала");
             }
-            let lines = diagnostics::tail(&diagnostics::log_path(&engine.data, source), 400, "")
-                .map_err(|_| "Журнал недоступен")?;
+            let path = diagnostics::log_path(&engine.data, source);
+            let lines = diagnostics::tail(&path, 400, "").map_err(|_| "Журнал недоступен")?;
+            let last_youtube_alsa_error = if source == "jarvis" {
+                diagnostics::tail(&path, 16, &YOUTUBE_ALSA_MESSAGE.to_lowercase())
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .rev()
+                    .filter_map(|line| log_event(&line, source))
+                    .find(|event| event["code"] == "youtube_alsa_write_failed")
+            } else {
+                None
+            };
             let limit = limit.unwrap_or(12).clamp(1, 25) as usize;
             json!({
                 "source": source,
                 "scanned_lines": lines.len(),
+                "last_youtube_alsa_error": last_youtube_alsa_error,
                 "events": lines.iter().rev().filter_map(|line| log_event(line, source)).take(limit).collect::<Vec<_>>(),
             })
         }
@@ -113,6 +127,13 @@ fn log_event(line: &str, source: &str) -> Option<Value> {
     } else {
         line
     };
+    if source == "jarvis" && message == YOUTUBE_ALSA_MESSAGE {
+        return Some(json!({
+            "time_local": local_time.map(|t| t.to_string()),
+            "code": "youtube_alsa_write_failed",
+            "message": YOUTUBE_ALSA_MESSAGE,
+        }));
+    }
     let code = if source == "jarvis" {
         local_time?;
         if let Some(fields) = message.strip_prefix("диагностика голоса: ") {
@@ -205,6 +226,18 @@ fn log_event(line: &str, source: &str) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_youtube_alsa_error_from_stderr_without_a_timestamp() {
+        let line = "YouTube: воспроизведение ALSA не принимает звук";
+        let event = log_event(line, "jarvis").unwrap();
+        assert_eq!(event["code"], "youtube_alsa_write_failed");
+        assert_eq!(event["message"], line);
+        assert!(event["time_local"].is_null());
+        let dated = log_event(&format!("2026/12/26 15:04:05 {line}"), "jarvis").unwrap();
+        assert_eq!(dated["time_local"], "2026-12-26T15:04:05");
+        assert!(log_event(&format!("{line}: private payload"), "jarvis").is_none());
+    }
 
     #[test]
     fn logs_only_expose_time_and_known_codes() {
