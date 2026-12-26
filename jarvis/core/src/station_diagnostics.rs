@@ -162,11 +162,21 @@ fn log_error(
     } else {
         line
     };
-    Some(json!({
+    let known = log_event(line, source);
+    let code = known
+        .as_ref()
+        .and_then(|event| event["code"].as_str())
+        .unwrap_or("unknown");
+    let mut result = json!({
         "source": source,
         "time_local": time_local.map(|t| t.to_string()),
-        "message": diagnostics::scrub_personal(&diagnostics::redact_secrets(message, secrets), private_words),
-    }))
+        "code": code,
+    });
+    if code == "youtube_alsa_write_failed" {
+        result["message"] = YOUTUBE_ALSA_MESSAGE.into();
+    }
+    let _ = (message, secrets, private_words);
+    Some(result)
 }
 
 fn log_event(line: &str, source: &str) -> Option<Value> {
@@ -296,9 +306,8 @@ mod tests {
         let error = log_error(line, "jarvis", &["secret".into()], &[]).unwrap();
         assert_eq!(error["source"], "jarvis");
         assert_eq!(error["time_local"], "2026-12-26T15:04:05");
-        let message = error["message"].as_str().unwrap();
-        assert!(!message.contains("secret"));
-        assert!(message.contains("[REDACTED]"));
+        assert_eq!(error["code"], "unknown");
+        assert!(error.get("message").is_none());
         assert!(log_error("обычная строка", "jarvis", &[], &[]).is_none());
     }
 
