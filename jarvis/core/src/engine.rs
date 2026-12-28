@@ -3600,10 +3600,8 @@ impl Engine {
             return true;
         }
         if !alarm && crate::offline_voice::asks_time(&cmd) {
-            self.timers.show_clock();
-            let now=self.store.now();
-            let reply=format!("Сейчас {:02}:{:02}.",now.hour(),now.minute());
-            self.journal.note("время",&text,&reply);
+            let reply = self.clock_reply();
+            self.journal.note("время", &text, &reply);
             self.speak_local(&reply);
             return true;
         }
@@ -4741,6 +4739,7 @@ impl Engine {
             if crate::hardware::has_battery() {
                 out.push_str("\nВопросы о твоём заряде, батарее, аккумуляторе колонки или подключении питания делегируй бэкенду. Он умеет читать заряд. Дождись ответа, не угадывай проценты.");
             }
+            out.push_str("\nНа отдельный вопрос «который час?» или «сколько времени?» отвечает сама колонка по своим часам. Не говори ничего и не вызывай delegation для такого вопроса.");
             out += rules::CHATGPT_LIVE_DELEGATION_RULES;
         }
         out
@@ -6855,6 +6854,7 @@ impl Engine {
                     return None;
                 }
                 let is_stop = fastcmd::is_stop(&command);
+                let is_clock = crate::offline_voice::asks_time(&command) && !self.timers.is_ringing();
                 let urgent_stop = is_stop && fastcmd::is_urgent_stop(&command);
                 let set_alarm_music = crate::music::is_set_current_track_as_alarm(&command);
                 let question = (!set_alarm_music)
@@ -6873,7 +6873,8 @@ impl Engine {
                     pre_checked = id;
                     pre_checked_text.clone_from(&text);
                     let is_local_vol = !text.trim_end().ends_with('?') && crate::speakervol::parse_volume_command(&command).is_some();
-                    let should_pre_mute = voice_prefix
+                    let should_pre_mute = is_clock
+                        || voice_prefix
                         || self.timers.stopwatch.command(&command).is_some()
                         || crate::multiroom::house::matches(&command)
                         || self.tools.local_vacuum_room(&command)
@@ -6938,7 +6939,7 @@ impl Engine {
                 if settled && (recipient.is_none() || is_stop) {
                     checked = id;
                     checked_text.clone_from(&text);
-                    let local = self.tools.speaker_handles_transcript(&text, &command);
+                    let local = is_clock || self.tools.speaker_handles_transcript(&text, &command);
                     if voice_prefix {
                         log::info!("Джарвис: голосовая команда плагина (перехват до модели)");
                     }
@@ -7022,7 +7023,7 @@ impl Engine {
                                     );
                                     let interrupted = result.as_ref().is_err_and(|err| err == INTERRUPTED);
                                     if let Err(err) = result {
-                                        log::info!("озвучка секундомера: {err}");
+                                        log::info!("озвучка локального ответа: {err}");
                                         if !interrupted {
                                             self.earcon(true);
                                         }
@@ -7158,6 +7159,12 @@ impl Engine {
                 return None;
             }
         }
+    }
+
+    fn clock_reply(&self) -> String {
+        self.timers.show_clock();
+        let now = self.store.now();
+        format!("Сейчас {:02}:{:02}.", now.hour(), now.minute())
     }
 
     /// Законченная фраза человека: «стоп», команды плагинов, Алисе и умному дому — сами, без модели.
@@ -7339,7 +7346,11 @@ impl Engine {
             return HandleResult::DoneSay(answer);
         }
         if crate::offline_voice::asks_time(&cmd) && !self.timers.is_ringing() {
-            self.timers.show_clock();
+            quiet();
+            let reply = self.clock_reply();
+            x.dialog().block_followups();
+            note("время", &reply);
+            return HandleResult::DoneSayIsolated(reply);
         }
         if s_snap.native_timers || s_snap.standalone_no_alice || self.timers.is_ringing() {
             let now = s_snap.now();
@@ -9773,6 +9784,30 @@ mod tests {
         fn say(&self, _text: &str) -> Result<(), String> { Ok(()) }
         fn close(&self) {}
         fn dialog(&self) -> &crate::session::Dialog { &self.dialog }
+    }
+
+    #[tokio::test]
+    async fn clock_question_uses_station_time_for_isolated_readback() {
+        let dir = std::env::temp_dir().join(format!("jarvis-clock-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = new_test_engine(&dir);
+        tokio::task::spawn_blocking(move || {
+            let session: std::sync::Arc<dyn crate::session::Session> =
+                SpySession::new(std::time::Instant::now());
+            let text = "Джарвис, сколько времени?";
+            session.dialog().on_streamed_user_final(text);
+            let before = engine.store.now();
+            let reply = engine.handle(&session, text, "модель");
+            let after = engine.store.now();
+            assert!([before, after].iter().any(|now| {
+                reply == super::HandleResult::DoneSayIsolated(format!(
+                    "Сейчас {:02}:{:02}.", now.hour(), now.minute()
+                ))
+            }), "{reply:?}");
+            assert!(engine.timers.clock_requested());
+            assert!(session.dialog().followups_blocked());
+        }).await.unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
