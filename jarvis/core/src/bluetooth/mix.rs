@@ -77,7 +77,6 @@ mod imp {
     use std::fs::File;
     use std::io::{Read, Write};
     use std::os::fd::{AsRawFd, OwnedFd};
-    use std::path::Path;
     use std::process::{Child, Command, Stdio};
     use std::sync::Mutex;
     use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
@@ -188,7 +187,7 @@ mod imp {
     impl Speaker {
         fn open(pcm: &str) -> io::Result<Self> {
             use std::os::unix::process::CommandExt;
-            let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" });
+            let mut cmd = Command::new(crate::audio::aplay_path());
             cmd.args(["-q", "-D", pcm, "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2"]);
             cmd.args(["-B", "240000", "-F", "20000", "-R", "100000"]);
             // Причину отказа ALSA пишет сама, прямо в журнал.
@@ -388,8 +387,13 @@ mod imp {
         fn mono_voice_is_added_to_both_channels_of_stereo_music() {
             let (mut music_in, mut music, _music) = source(2);
             let (mut voice_in, mut voice, _voice) = source(1);
-            music_in.write_all(&pcm(100, CUSHION * 2 + PERIOD * 4)).unwrap();
-            voice_in.write_all(&pcm(1000, CUSHION + PERIOD)).unwrap();
+            // Заполняем буфер порциями, которые помещаются даже в pipe на 4 КиБ.
+            for _ in 0..(CUSHION + PERIOD) / PERIOD {
+                music_in.write_all(&pcm(100, PERIOD * 2)).unwrap();
+                music.fill();
+                voice_in.write_all(&pcm(1000, PERIOD)).unwrap();
+                voice.fill();
+            }
             assert_eq!(mixed(&mut [&mut music, &mut voice]), [1100; PERIOD * 2]);
         }
 
