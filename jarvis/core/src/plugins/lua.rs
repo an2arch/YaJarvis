@@ -3079,8 +3079,10 @@ mod tests {
                         local args = req.args or {{}}
                         if op == 'play' then
                             active = true; playing = true; paused = false
-                            cur = {{ ID = '{id}-1', Title = args.query or 'Трек', Author = '{id}' }}
+                            cur = {{ ID = '{id}-1', Title = args.query or 'Трек', Author = '{id}', Shuffle = args.shuffle }}
                             return {{ value = cur, state = st() }}
+                        elseif op == 'shuffle' then
+                            return {{ value = true, state = st() }}
                         elseif op == 'play_liked' then
                             active = true; playing = true; paused = false
                             cur = {{ ID = '{id}-like', Title = 'Любимый трек', Author = '{id}' }}
@@ -3210,6 +3212,13 @@ mod tests {
         assert_eq!(music.active_provider_id().as_deref(), Some("alpha"));
         assert!(music.state().playing);
 
+        let shuffled = crate::tools::ASKED.scope(
+            "поставь Jazz с перемешиванием".into(),
+            tools.call("play_music", r#"{"query":"Jazz","source":"alpha"}"#),
+        ).await;
+        assert_eq!(shuffled, "Включил (Alpha Music): Jazz.");
+        assert_eq!(music.state().cur["Shuffle"], true);
+
         let snap = music.snapshot(&host).await;
         assert_eq!(snap["source"], "alpha");
         assert_eq!(snap["source_name"], "Alpha Music");
@@ -3217,6 +3226,11 @@ mod tests {
 
         assert_eq!(music.control(&host, "пауза").await.as_deref(), Some("Пауза."));
         assert!(music.state().paused);
+        let before = music.state().cur;
+        let shuffled = tools.call("music_control", r#"{"command":"включи перемешивание"}"#).await;
+        assert_eq!(shuffled, "Перемешал очередь со следующего трека.");
+        assert!(music.state().paused);
+        assert_eq!(music.state().cur, before);
 
         let intent_res = music.play_intent(&host, "включи мои лайки в вк").await.unwrap();
         assert_eq!(intent_res, "Включил понравившиеся (Beta VK Music): Любимый трек.");
