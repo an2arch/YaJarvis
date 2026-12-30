@@ -2594,6 +2594,17 @@ const STOP_WORDS: &[&str] = &[
     "отключить", "хватит", "off", "выключи все", "выключи это", "выруби это",
 ];
 
+/// У короткого «выключи» ещё может появиться объект команды.
+pub(crate) fn unfinished_stop(text: &str) -> bool {
+    let normalized = fastcmd::strip_lead(&fastcmd::norm_text(text));
+    let mut words = normalized.split_whitespace();
+    words.next().is_some_and(is_music_off_verb) && words.all(is_music_off_verb)
+}
+
+fn is_music_off_verb(word: &str) -> bool {
+    matches!(word, "выключи" | "выключить" | "отключи" | "отключить" | "выруби" | "вырубить" | "останови" | "остановить")
+}
+
 /// Время разбирает delayed.rs. Что он не понял («после этой песни»), нельзя выполнять сразу.
 pub const DEFERRED_STOP_REPLY: &str = "Так по времени выключить не смогу. Скажите, через сколько минут или во сколько.";
 
@@ -2698,10 +2709,12 @@ pub fn command(text: &str) -> Option<(&'static str, Value, &'static str)> {
     {
         return Some(("shuffle", json!({"on": true}), "Перемешал очередь со следующего трека."));
     }
-    if matches!(shuffle.as_str(),
-        "выключи перемешивание" | "выключить перемешивание" | "отключи перемешивание"
-        | "отключить перемешивание" | "выключи перемешивание треков" | "выключи шафл"
-        | "верни исходный порядок" | "верни исходный порядок треков" | "верни оригинальный порядок"
+    let mut words = shuffle.split_whitespace().filter(|w| *w != "пожалуйста");
+    let off = words.next().is_some_and(is_music_off_verb)
+        && matches!(words.skip_while(|w| is_music_off_verb(w)).collect::<Vec<_>>().as_slice(),
+            ["перемешивание"] | ["перемешивание", "треков" | "музыки"] | ["шафл"]);
+    if off || matches!(shuffle.as_str(),
+        "верни исходный порядок" | "верни исходный порядок треков" | "верни оригинальный порядок"
         | "верни порядок треков" | "играй по порядку" | "продолжай по порядку")
     {
         return Some(("shuffle", json!({"on": false}), "Вернул исходный порядок оставшихся треков."));
@@ -4729,6 +4742,18 @@ mod tests {
         assert_eq!(split_shuffle_suffix("https://www.youtube.com/playlist?list=PLxY с перемешиванием."),
             ("https://www.youtube.com/playlist?list=PLxY", true));
         assert_eq!(command("Джарвис, включи перемешивание").unwrap().0, "shuffle");
+    }
+
+    #[test]
+    fn waits_for_the_object_of_a_voice_stop_verb() {
+        assert!(unfinished_stop("Джарвис, выключи"));
+        assert!(unfinished_stop("Выключи, отключи"));
+        assert!(!unfinished_stop("Стоп"));
+        assert!(!unfinished_stop("Выключи музыку"));
+        let text = "Выключи, отключи перемешивание";
+        assert!(!unfinished_stop(text));
+        let (op, args, _) = command(text).unwrap();
+        assert_eq!((op, args), ("shuffle", json!({"on": false})));
     }
 
     #[test]

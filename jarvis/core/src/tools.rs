@@ -1041,9 +1041,9 @@ impl Tools {
             let desc = if !has_music {
                 ""
             } else if only_youtube {
-                "Управлять тем, что сейчас играет с YouTube: пауза, продолжить, перемотка вперёд/назад, с начала, следующее видео, похожее (радио), повтор (на репит), поставь лайк, убери лайк, выключить, что играет, что в очереди, «включи перемешивание» и «выключи перемешивание» со следующего трека. ВАЖНО: в русском языке «перемотай на N секунд/минут» без слова «назад»/«отмотай» ВСЕГДА означает перемотку ВПЕРЁД — передавай «перемотай вперёд на N секунд/минут»; передавай «назад на ...» только если явно сказали «назад», «обратно» или «отмотай»."
+                "Управлять тем, что сейчас играет с YouTube: пауза, продолжить, перемотка вперёд/назад, с начала, следующее видео, похожее (радио), повтор (на репит), поставь лайк, убери лайк, выключить, что играет, что в очереди, «включи перемешивание» и «выключи перемешивание» со следующего трека. Передавай слово «перемешивание» целиком, эти команды меняют порядок очереди. «Выключи музыку» останавливает воспроизведение. ВАЖНО: в русском языке «перемотай на N секунд/минут» без слова «назад»/«отмотай» ВСЕГДА означает перемотку ВПЕРЁД — передавай «перемотай вперёд на N секунд/минут»; передавай «назад на ...» только если явно сказали «назад», «обратно» или «отмотай»."
             } else {
-                "Управлять тем, что сейчас играет в музыкальном плеере (YouTube или музыкальные плагины): пауза, продолжить, перемотка вперёд/назад, с начала, следующее, похожее (радио), повтор (на репит), поставь лайк, убери лайк, выключить, что играет, что в очереди, «включи перемешивание» и «выключи перемешивание» со следующего трека. ВАЖНО: в русском языке «перемотай на N секунд/минут» без слова «назад»/«отмотай» ВСЕГДА означает перемотку ВПЕРЁД — передавай «перемотай вперёд на N секунд/минут»; передавай «назад на ...» только если явно сказали «назад», «обратно» или «отмотай»."
+                "Управлять тем, что сейчас играет в музыкальном плеере (YouTube или музыкальные плагины): пауза, продолжить, перемотка вперёд/назад, с начала, следующее, похожее (радио), повтор (на репит), поставь лайк, убери лайк, выключить, что играет, что в очереди, «включи перемешивание» и «выключи перемешивание» со следующего трека. Передавай слово «перемешивание» целиком, эти команды меняют порядок очереди. «Выключи музыку» останавливает воспроизведение. ВАЖНО: в русском языке «перемотай на N секунд/минут» без слова «назад»/«отмотай» ВСЕГДА означает перемотку ВПЕРЁД — передавай «перемотай вперёд на N секунд/минут»; передавай «назад на ...» только если явно сказали «назад», «обратно» или «отмотай»."
             };
             let desc = if phone_controls {
                 format!("Управлять плеером телефона по Bluetooth: «пауза», «продолжи», «дальше» (следующий трек), «предыдущий». {desc}")
@@ -1487,14 +1487,40 @@ impl Tools {
             if c.is_empty() {
                 return "Не понял команду для музыки.".into();
             }
-            let user_text = ASKED.try_with(String::clone).ok().or_else(|| self
-                .session_ctx
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|ctx| (ctx.user_turn)().text));
+            let mut user_text = ASKED.try_with(String::clone).ok();
+            let requested_stop = crate::music::command(&c).is_some_and(|(op, _, _)| op == "stop");
+            if user_text.is_none() {
+                let ctx = self.session_ctx.lock().unwrap().clone();
+                if let Some(ctx) = ctx {
+                    let mut turn = (ctx.user_turn)();
+                    if requested_stop {
+                        // GPT Live может отправить инструмент после первого слова и до конца расшифровки.
+                        let first = turn.turn_id;
+                        for _ in 0..32 {
+                            if !turn.text.is_empty() && turn.user_finalized {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            turn = (ctx.user_turn)();
+                            if first != 0 && turn.turn_id != first {
+                                return "Реплика уже сменилась.".into();
+                            }
+                        }
+                        if !turn.user_finalized {
+                            return "Дождись полной расшифровки команды плеера.".into();
+                        }
+                    }
+                    user_text = Some(turn.text);
+                }
+            }
             if let Some(text) = user_text.as_ref().filter(|t| crate::music::command(t).is_some_and(|(op, _, _)| op == "shuffle")) {
                 return m(text.clone()).await;
+            }
+            if requested_stop && let Some(text) = user_text.as_deref()
+                && !crate::music::command(text).is_some_and(|(op, _, _)| matches!(op, "stop" | "pause"))
+                && fastcmd::norm_text(text).split_whitespace().any(|w| matches!(w, "шафл") || w.starts_with("перемешиван"))
+            {
+                return "Уточни, как изменить порядок треков, оставив музыку играть.".into();
             }
             let normalized = normalize_music_control_command(&c, user_text.as_deref());
             if self.prompt_access.is_none() && normalized != c
@@ -2250,6 +2276,36 @@ mod tests {
             wake,
             speaker: None,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_model_stop_waits_for_the_rest_of_the_shuffle_request() {
+        let dir = std::env::temp_dir().join(format!("jarvis-music-stop-{}", crate::settings::rand_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let mut tools = Tools::new(host, store);
+        tools.music_ctl = Some(Arc::new(|text| Box::pin(async move { text })));
+        let began = tokio::time::Instant::now();
+        let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+        ctx.user_turn = Arc::new(move || {
+            let finalized = began.elapsed() >= Duration::from_millis(150);
+            crate::session::UserTurnSnapshot {
+                turn_id: 1,
+                text: if finalized { "Выключи, отключи перемешивание" } else { "Выключи" }.into(),
+                user_turns: 1,
+                recent: Vec::new(),
+                turn_complete: false,
+                user_finalized: finalized,
+                since_last_user_chunk: Duration::ZERO,
+                has_recent_input: true,
+            }
+        });
+        let _guard = tools.enter_voice_session(ctx);
+        assert_eq!(tools.call("music_control", r#"{"command":"выключи музыку"}"#).await, "Выключи, отключи перемешивание");
+        assert_eq!(ASKED.scope("выключи музыку".into(),
+            tools.call("music_control", r#"{"command":"выключи музыку"}"#)).await, "выключи музыку");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

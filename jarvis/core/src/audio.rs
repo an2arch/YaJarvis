@@ -619,9 +619,9 @@ impl Player {
         self.wait_released(Duration::from_millis(1500));
         let generation = self.generation.load(Ordering::Acquire);
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
-        let bt_pcm = crate::bluetooth::output_pcm_for(role);
-        if bt_pcm.is_none() { crate::dmix::free_abandoned(); }
-        let bypass = if bt_pcm.is_none() && self.mini1_pcm.is_none() {
+        let bt_pcm = if cfg!(test) { None } else { crate::bluetooth::output_pcm_for(role) };
+        if !cfg!(test) && bt_pcm.is_none() { crate::dmix::free_abandoned(); }
+        let bypass = if !cfg!(test) && bt_pcm.is_none() && self.mini1_pcm.is_none() {
             if role != crate::bluetooth::AudioRole::Cue { crate::speakervol::duck_before_voice(); }
             crate::speakervol::duck_gain().zip(crate::speakervol::bypass_pcm())
         } else {
@@ -635,6 +635,11 @@ impl Player {
         } else if let Some(helper) = &self.mini1_pcm {
             let mut cmd = Command::new(helper);
             cmd.env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs").arg(out.to_string());
+            cmd
+        } else if cfg!(test) {
+            // Сохраняем pipe и завершение проигрывателя, отправляя PCM в пустой вывод.
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", "exec cat >/dev/null"]);
             cmd
         } else {
             let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" });
