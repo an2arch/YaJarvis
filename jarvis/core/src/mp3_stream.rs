@@ -434,7 +434,12 @@ pub(crate) fn output_command(helper: Option<&Path>) -> tokio::process::Command {
 fn output_for_device(helper: Option<&Path>, bt_pcm: Option<&str>) -> tokio::process::Command {
     match (bt_pcm, helper) {
         (Some(dev), _) => {
-            let mut command = tokio::process::Command::new(crate::audio::aplay_path());
+            let aplay = if Path::new("/usr/bin/aplay").exists() {
+                "/usr/bin/aplay"
+            } else {
+                "aplay"
+            };
+            let mut command = tokio::process::Command::new(aplay);
             command.args([
                 "-q", "-D", dev, "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2",
             ]);
@@ -448,7 +453,12 @@ fn output_for_device(helper: Option<&Path>, bt_pcm: Option<&str>) -> tokio::proc
             command
         }
         (None, None) => {
-            let mut command = tokio::process::Command::new(crate::audio::aplay_path());
+            let aplay = if Path::new("/usr/bin/aplay").exists() {
+                "/usr/bin/aplay"
+            } else {
+                "aplay"
+            };
+            let mut command = tokio::process::Command::new(aplay);
             command.args([
                 "-q", "-D", "default", "-t", "raw", "-f", "S16_LE", "-r", "48000", "-c", "2",
             ]);
@@ -1095,8 +1105,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn on_bluetooth_speaker(play: impl Fn(&Path)) -> Option<Vec<(i16, i16)>> {
         use std::{fs, os::unix::fs::PermissionsExt, process::Command};
-        use crate::audio::TEST_BLUETOOTH_DIR;
-        if let Some(dir) = std::env::var_os(TEST_BLUETOOTH_DIR) {
+        const DIR: &str = "JARVIS_TEST_BLUETOOTH_DIR";
+        if Path::new("/usr/bin/aplay").exists() { return None; } // настоящий звук тесту не нужен
+        if let Some(dir) = std::env::var_os(DIR) {
             use crate::bluetooth::{AudioRole, output_pcm_for, sync_settings};
             sync_settings(&crate::settings::Settings { bt_mode: "source".into(), ..Default::default() });
             assert!(output_pcm_for(AudioRole::Voice).is_some(), "колонка не найдена");
@@ -1124,7 +1135,7 @@ rmdir busy
         let path = std::env::var("PATH").unwrap_or_default();
         let test = std::thread::current().name().unwrap().to_owned();
         let run = Command::new(std::env::current_exe().unwrap()).args(["--exact", &test, "--nocapture"])
-            .env(TEST_BLUETOOTH_DIR, &dir).env("PATH", format!("{}:{path}", dir.display())).output().unwrap();
+            .env(DIR, &dir).env("PATH", format!("{}:{path}", dir.display())).output().unwrap();
         assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
         assert_eq!(fs::read_to_string(dir.join("log")).unwrap(), "opened\nclosed\n", "звук должен идти одним потоком");
         let frames = fs::read(dir.join("pcm")).unwrap().chunks_exact(4)

@@ -20,17 +20,6 @@ use std::{
 
 pub const MIC_RATE: u32 = 16000;
 
-#[cfg(test)]
-pub(crate) const TEST_BLUETOOTH_DIR: &str = "JARVIS_TEST_BLUETOOTH_DIR";
-
-pub(crate) fn aplay_path() -> PathBuf {
-    #[cfg(test)]
-    if let Some(dir) = std::env::var_os(TEST_BLUETOOTH_DIR) {
-        return PathBuf::from(dir).join("aplay");
-    }
-    PathBuf::from(if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" })
-}
-
 /// Время приёма до постановки в очередь. Медленный подписчик может
 /// получить кадр уже после смены режима микрофона.
 #[derive(Clone)]
@@ -630,13 +619,9 @@ impl Player {
         self.wait_released(Duration::from_millis(1500));
         let generation = self.generation.load(Ordering::Acquire);
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
-        #[cfg(test)]
-        let bt_pcm = std::env::var_os(TEST_BLUETOOTH_DIR)
-            .and_then(|_| crate::bluetooth::output_pcm_for(role));
-        #[cfg(not(test))]
         let bt_pcm = crate::bluetooth::output_pcm_for(role);
-        if !cfg!(test) && bt_pcm.is_none() { crate::dmix::free_abandoned(); }
-        let bypass = if !cfg!(test) && bt_pcm.is_none() && self.mini1_pcm.is_none() {
+        if bt_pcm.is_none() { crate::dmix::free_abandoned(); }
+        let bypass = if bt_pcm.is_none() && self.mini1_pcm.is_none() {
             if role != crate::bluetooth::AudioRole::Cue { crate::speakervol::duck_before_voice(); }
             crate::speakervol::duck_gain().zip(crate::speakervol::bypass_pcm())
         } else {
@@ -644,20 +629,15 @@ impl Player {
         };
         let mut low_latency = false;
         let mut cmd = if let Some(ref bt_dev) = bt_pcm {
-            let mut cmd = Command::new(aplay_path());
+            let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" });
             cmd.args(["-q", "-D", bt_dev, "-t", "raw", "-f", "S16_LE", "-r", &out.to_string(), "-c", "1"]);
             cmd
         } else if let Some(helper) = &self.mini1_pcm {
             let mut cmd = Command::new(helper);
             cmd.env("LD_LIBRARY_PATH", "/system/vendor/quasar/libs").arg(out.to_string());
             cmd
-        } else if cfg!(test) {
-            // Сохраняем pipe и завершение проигрывателя, отправляя PCM в пустой вывод.
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", "exec cat >/dev/null"]);
-            cmd
         } else {
-            let mut cmd = Command::new(aplay_path());
+            let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" });
             let device = bypass.map_or("default", |(_, pcm)| pcm);
             cmd.args(["-q", "-D", device, "-t", "raw", "-f", "S16_LE", "-r", &out.to_string(), "-c", "1"]);
             if APLAY_LOW_LATENCY_OK.load(Ordering::Relaxed) {

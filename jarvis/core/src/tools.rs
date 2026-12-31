@@ -1493,11 +1493,13 @@ impl Tools {
                 let ctx = self.session_ctx.lock().unwrap().clone();
                 if let Some(ctx) = ctx {
                     let mut turn = (ctx.user_turn)();
-                    if requested_stop {
+                    if requested_stop && crate::music::unfinished_stop(&turn.text) {
                         // GPT Live может отправить инструмент после первого слова и до конца расшифровки.
                         let first = turn.turn_id;
                         for _ in 0..32 {
-                            if !turn.text.is_empty() && turn.user_finalized {
+                            if turn.user_finalized
+                                || (!turn.text.is_empty() && !crate::music::unfinished_stop(&turn.text))
+                            {
                                 break;
                             }
                             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1506,7 +1508,7 @@ impl Tools {
                                 return "Реплика уже сменилась.".into();
                             }
                         }
-                        if !turn.user_finalized {
+                        if !turn.user_finalized && crate::music::unfinished_stop(&turn.text) {
                             return "Дождись полной расшифровки команды плеера.".into();
                         }
                     }
@@ -2305,6 +2307,24 @@ mod tests {
         assert_eq!(tools.call("music_control", r#"{"command":"выключи музыку"}"#).await, "Выключи, отключи перемешивание");
         assert_eq!(ASKED.scope("выключи музыку".into(),
             tools.call("music_control", r#"{"command":"выключи музыку"}"#)).await, "выключи музыку");
+        for text in ["", "выключи музыку"] {
+            let mut immediate_ctx = test_voice_ctx(Arc::new(|| {}), None);
+            let text_owned = text.to_string();
+            immediate_ctx.user_turn = Arc::new(move || crate::session::UserTurnSnapshot {
+                turn_id: 2,
+                text: text_owned.clone(),
+                user_turns: 1,
+                recent: Vec::new(),
+                turn_complete: false,
+                user_finalized: false,
+                since_last_user_chunk: Duration::ZERO,
+                has_recent_input: true,
+            });
+            let _guard = tools.enter_voice_session(immediate_ctx);
+            let t0 = tokio::time::Instant::now();
+            assert_eq!(tools.call("music_control", r#"{"command":"выключи музыку"}"#).await, "выключи музыку");
+            assert!(t0.elapsed() < Duration::from_millis(50), "text={text:?} unexpectedly waited {:?}", t0.elapsed());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 
