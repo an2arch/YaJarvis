@@ -1249,10 +1249,32 @@ impl Tools {
         if self.prompt_denied() || (self.prompt_access.is_some() && matches!(name, "recall_conversation" | "edit_memory")) {
             return "Инструмент недоступен в этом разговоре.".into();
         }
-        if self.prompt_access.is_none() && self.session_ctx.lock().unwrap().as_ref().is_some_and(|c| crate::multiroom::house::matches(&(c.user_turn)().text)){
-            // Не «для другой колонки»: местный разбор берёт и свои команды, например «включи музыку»,
-            // а модель по такому ответу переспрашивала, какую колонку включить (#464).
-            return "Команду обрабатывает колонка. Не повторяй действие, не переспрашивай и не озвучивай подтверждение.".into()
+        let transcript = if self.prompt_access.is_none() {
+            self.session_ctx.lock().unwrap().as_ref().map(|ctx| (ctx.user_turn.clone(), ctx.wake_phrase.clone()))
+        } else {
+            None
+        };
+        if let Some((user_turn, wake_phrase)) = transcript {
+            let mut turn = user_turn();
+            let command = if matches!(name, "play_music" | "music_control" | "alice_command") {
+                // Gemini can ask to start the player before the last words reach the transcript.
+                let first = turn.turn_id;
+                for _ in 0..32 {
+                    if !turn.text.is_empty() && (turn.user_finalized || turn.turn_complete
+                        || turn.since_last_user_chunk >= Duration::from_millis(750)) { break; }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    turn = user_turn();
+                    if first != 0 && turn.turn_id != first {
+                        return "Реплика уже сменилась.".into();
+                    }
+                }
+                fastcmd::command_for_phrase(&turn.text, &wake_phrase)
+            } else {
+                turn.text
+            };
+            if crate::multiroom::house::matches(&command) {
+                return "Команду обрабатывает колонка. Не повторяй действие, не переспрашивай и не озвучивай подтверждение.".into();
+            }
         }
         if name.ends_with("telegram_send") && crate::multiroom::house::linked() {
             let ctx = self.session_ctx.lock().unwrap().clone();
@@ -2570,6 +2592,37 @@ mod tests {
         assert!(dialog.claim_local_schedule());
         assert!(tools.taken_by_speaker("schedule", args).await.is_some());
         assert!(tools.taken_by_speaker("home_assistant", "{}").await.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn early_music_tool_leaves_personal_music_to_the_speaker() {
+        let dir = std::env::temp_dir().join(format!("jarvis-music-tool-{}", crate::settings::rand_hex(6)));
+        let store = Store::open(dir.join("settings.json")).unwrap();
+        let host = Host::new(dir.clone(), crate::plugins::Hooks::default());
+        let tools = Tools::new(host, store);
+        let dialog = Arc::new(crate::session::Dialog::new(
+            Arc::new(crate::journal::Journal::default()), "gemini", "",
+        ));
+        let mut ctx = test_voice_ctx(Arc::new(|| {}), None);
+        ctx.wake_phrase = "компьютер".into();
+        ctx.user_turn = { let dialog = dialog.clone(); Arc::new(move || dialog.user_turn_snapshot()) };
+        let _guard = tools.enter_voice_session(ctx);
+
+        dialog.on_user("Компьютер, включи мою");
+        let (reply, ()) = tokio::join!(
+            tools.call("play_music", r#"{"query":"музыка","source":"youtube"}"#),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                dialog.on_streamed_user_final("Компьютер, включи мою музыку");
+            },
+        );
+        assert!(reply.starts_with("Команду обрабатывает колонка."), "{reply}");
+
+        dialog.finish_for_readback();
+        dialog.on_streamed_user_final("включи мою музыку на ютубе");
+        let explicit = tools.call("play_music", r#"{"query":"мои лайки","source":"youtube"}"#).await;
+        assert!(!explicit.starts_with("Команду обрабатывает колонка."), "{explicit}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
