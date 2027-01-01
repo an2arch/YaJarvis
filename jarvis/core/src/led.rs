@@ -528,6 +528,17 @@ impl Midi {
         self.music.is_some() || self.brightness > 0.004 || self.equalizer.active()
     }
 
+    fn switch_display_mode(&mut self, previous: Mode, mode: Mode) {
+        use crate::led_midi::Owner;
+        if mode != Mode::Off {
+            self.play_event(mode.name(), Owner::Mode(mode));
+        }
+        // При прямой смене клипа новый владелец сохраняет исходный снимок часов.
+        if let Some(display) = &mut self.display {
+            display.stop(Owner::Mode(previous));
+        }
+    }
+
     /// Анимация события на дисплее. Для состояний (слушаю, думаю, говорю) клип с повтором
     /// крутится, пока состояние не сменится; без повтора — играет один раз.
     fn play_event(&mut self, id: &str, owner: crate::led_midi::Owner) -> bool {
@@ -4329,11 +4340,10 @@ impl Inner {
                 Mode::Bluetooth=>Some("bluetooth_pairing"), Mode::Error=>Some("error"), _=>None,
             }.and_then(|name|crate::led_scene::system_pattern(&format!("oknix/{name}.led")));
         } else { st.midi.logo_pattern=None; }
-        if let Some(display) = &mut st.midi.display {
-            display.stop(crate::led_midi::Owner::Mode(previous));
-            if previous == Mode::Off && mode != Mode::Off {
-                display.stop(crate::led_midi::Owner::Event);
-            }
+        if previous == Mode::Off && mode != Mode::Off
+            && let Some(display) = &mut st.midi.display
+        {
+            display.stop(crate::led_midi::Owner::Event);
         }
         if st.mode == Mode::Off {
             // на Миди кольцо перетекает в новое состояние само, без возврата к системному кадру
@@ -4368,9 +4378,7 @@ impl Inner {
         }
         st.midi.timer_signal = false;
         st.since = Instant::now();
-        if mode != Mode::Off {
-            st.midi.play_event(mode.name(), crate::led_midi::Owner::Mode(mode));
-        }
+        st.midi.switch_display_mode(previous, mode);
         if mode == Mode::Off {
             let display_playing = st.midi.display.as_ref().is_some_and(|d| d.pending());
             st.advance_firmware_minute();
@@ -5576,6 +5584,31 @@ mod tests {
         st.station3.as_mut().unwrap().set_playing(None);
         st.draw_station3_clock(Some(&sound));
         assert_eq!(pixels(), clock);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn midi_mode_clip_handoff_keeps_the_last_frame_until_the_next_clip() {
+        use crate::led_midi::{SEGMENTS, SavedClip, tests::file_display};
+        let dir = std::env::temp_dir().join(format!("midi-handoff-{}", crate::settings::rand_hex(6)));
+        let mut st = state_with_clock(vec![]);
+        st.midi.display = Some(file_display(&dir));
+        let first = dir.join(SEGMENTS[0]);
+        std::fs::write(&first, "17").unwrap();
+        for (mode, brightness) in [(Mode::Listening, 40), (Mode::Thinking, 80)] {
+            let clip = SavedClip { frames: vec![vec![brightness; SEGMENTS.len()]], repeat: true, smooth: false };
+            st.midi.events.insert(mode.name().into(), clip.compile().unwrap());
+        }
+        st.midi.switch_display_mode(Mode::Off, Mode::Listening);
+        assert!(st.midi.display.as_mut().unwrap().render(Instant::now()));
+        let listening = read_int(&first);
+        assert_ne!(listening, 17);
+        st.midi.switch_display_mode(Mode::Listening, Mode::Thinking);
+        assert_eq!(read_int(&first), listening);
+        assert!(st.midi.display.as_mut().unwrap().render(Instant::now()));
+        assert_ne!(read_int(&first), listening);
+        st.midi.switch_display_mode(Mode::Thinking, Mode::Off);
+        assert_eq!(read_int(&first), 17);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
