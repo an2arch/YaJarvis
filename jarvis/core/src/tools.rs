@@ -1256,7 +1256,7 @@ impl Tools {
         };
         if let Some((user_turn, wake_phrase)) = transcript {
             let mut turn = user_turn();
-            let command = if matches!(name, "play_music" | "music_control" | "alice_command") {
+            let command = if matches!(name, "play_music" | "alice_command") {
                 // Gemini can ask to start the player before the last words reach the transcript.
                 let first = turn.turn_id;
                 for _ in 0..32 {
